@@ -5,9 +5,11 @@ const os = require('os');
 const { WebSocketServer } = require('ws');
 const crypto = require('crypto');
 
-const PORT = 3000;
-const UPLOAD_DIR = path.join(__dirname, 'uploads');
-const MESSAGES_FILE = path.join(__dirname, 'messages.json');
+// 环境变量配置（支持 .env / export / --env-file）
+const PORT = parseInt(process.env.PORT, 10) || 3000;
+const HOST = process.env.HOST || '0.0.0.0';
+const UPLOAD_DIR = path.resolve(process.env.UPLOAD_DIR || path.join(__dirname, 'uploads'));
+const MESSAGES_FILE = path.resolve(process.env.MESSAGES_FILE || path.join(__dirname, 'messages.json'));
 
 if (!fs.existsSync(UPLOAD_DIR)) fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
@@ -57,8 +59,18 @@ const MIME = {
   '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
 };
 
-// HTTP Server
-const server = http.createServer((req, res) => {
+// ── 请求处理函数 ──────────────────────────────────
+// 放在外面避免每次重试都重新解析函数体
+let _wss = null;
+function broadcast(data) {
+  if (!_wss) return;
+  const msg = JSON.stringify(data);
+  for (const ws of _wss.clients) {
+    if (ws.readyState === 1) ws.send(msg);
+  }
+}
+
+function handleRequest(req, res) {
   const url = new URL(req.url, `http://${req.headers.host}`);
   const pathname = url.pathname;
 
@@ -226,20 +238,61 @@ const server = http.createServer((req, res) => {
 
   res.writeHead(404);
   res.end('Not Found');
-});
-
-// WebSocket
-const wss = new WebSocketServer({ server });
-function broadcast(data) {
-  const msg = JSON.stringify(data);
-  for (const ws of wss.clients) {
-    if (ws.readyState === 1) ws.send(msg);
-  }
 }
 
-const localIP = getLocalIP();
-server.listen(PORT, '0.0.0.0', () => {
-  console.log(`\n  ✅ 局域网传输服务已启动\n`);
-  console.log(`  🌐 本机访问:   http://localhost:${PORT}`);
-  console.log(`  📡 局域网访问: http://${localIP}:${PORT}\n`);
-});
+// ── 自动端口切换启动 ──────────────────────────────
+function startServer(port, maxRetries = 20) {
+  if (port > PORT + maxRetries) {
+    console.error(`\n  ❌ 尝试了 ${maxRetries} 个端口均被占用，请手动指定端口：`);
+    console.error(`     export PORT=XXXX  && npm start   # macOS/Linux`);
+    console.error(`     set PORT=XXXX    && npm start   # Windows cmd`);
+    console.error(`     $env:PORT=XXXX   && npm start   # Windows PowerShell\n`);
+    process.exit(1);
+  }
+
+  const server = http.createServer(handleRequest);
+
+  // 端口占用的自动切换（防重复标记）
+  let eaddrHandled = false;
+  function handleEADDR(err) {
+    if (eaddrHandled) return;
+    if (err.code !== 'EADDRINUSE') {
+      console.error('  ❌ 服务器错误:', err);
+      process.exit(1);
+      return;
+    }
+    eaddrHandled = true;
+    const next = port + 1;
+    console.log(`  ⚠️  端口 ${port} 被占用，尝试 ${next}...`);
+    server.close();
+    startServer(next, maxRetries);
+  }
+
+  server.on('error', handleEADDR);
+
+  _wss = new WebSocketServer({ server });
+  // ws 内部会把 HTTP server 的 error 重新抛到 WebSocketServer
+  _wss.on('error', handleEADDR);
+
+  const localIP = getLocalIP();
+  server.listen(port, HOST, () => {
+    const actualPort = server.address().port;
+    console.log(`\n  ✅ 局域网传输服务已启动\n`);
+    if (actualPort !== PORT) {
+      console.log(`  ⚠️  端口 ${PORT} 被占用，自动切换至 ${actualPort}`);
+    }
+    console.log(`  🌐 本机访问:   http://localhost:${actualPort}`);
+    console.log(`  📡 局域网访问: http://${localIP}:${actualPort}`);
+    console.log(`  ⚙️  配置:`);
+    console.log(`     PORT         = ${actualPort}${actualPort !== PORT ? ` (原始: ${PORT})` : ''}`);
+    console.log(`     HOST         = ${HOST}`);
+    console.log(`     UPLOAD_DIR   = ${UPLOAD_DIR}`);
+    console.log(`     MESSAGES_FILE = ${MESSAGES_FILE}`);
+    if (PORT !== 3000 || actualPort !== PORT) {
+      console.log(`  💡 使用非默认端口，请确保防火墙放行 TCP ${actualPort}`);
+    }
+    console.log('');
+  });
+}
+
+startServer(PORT);
