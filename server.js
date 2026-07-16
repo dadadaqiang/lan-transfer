@@ -4,6 +4,7 @@ const path = require('path');
 const os = require('os');
 const { WebSocketServer } = require('ws');
 const crypto = require('crypto');
+const busboy = require('busboy');
 
 // 环境变量配置（支持 .env / export / --env-file）
 const PORT = parseInt(process.env.PORT, 10) || 3000;
@@ -111,57 +112,61 @@ function handleRequest(req, res) {
 
   // API: Upload files
   if (pathname === '/api/upload' && req.method === 'POST') {
-    const boundary = req.headers['content-type']?.split('boundary=')[1];
-    if (!boundary) { res.writeHead(400); res.end('No boundary'); return; }
+    const pending = [];
+    let fileCount = 0;
+    let fileDone = 0;
 
-    const chunks = [];
-    req.on('data', c => chunks.push(c));
-    req.on('end', () => {
-      const raw = Buffer.concat(chunks);
-      const boundaryBuf = Buffer.from('--' + boundary);
-      const parts = [];
+    const writeStreamDone = (msg) => {
+      messages.push(msg);
+      pending.push(msg);
+      fileDone++;
+      saveMessages();
+      broadcast({ event: 'new', message: msg });
+    };
 
-      let start = 0;
-      while (true) {
-        const bStart = raw.indexOf(boundaryBuf, start);
-        if (bStart === -1) break;
-        const bEnd = raw.indexOf(boundaryBuf, bStart + boundaryBuf.length);
-        if (bEnd === -1) break;
+    const bb = busboy({ headers: req.headers, defParamCharset: 'utf8' });
 
-        const part = raw.slice(bStart + boundaryBuf.length + 2, bEnd - 2);
-        const headerEnd = part.indexOf('\r\n\r\n');
-        if (headerEnd !== -1) {
-          const header = part.slice(0, headerEnd).toString();
-          const data = part.slice(headerEnd + 4);
-          const nameMatch = header.match(/name="([^"]+)"/);
-          const fileMatch = header.match(/filename="([^"]+)"/);
-          if (fileMatch && fileMatch[1]) {
-            parts.push({ name: nameMatch?.[1], filename: fileMatch[1], data });
-          }
-        }
-        start = bEnd;
-      }
-
-      const results = [];
-      for (const part of parts) {
-        const ext = path.extname(part.filename);
+    bb.on('file', (fieldname, file, info) => {
+      const { filename } = info;
+      const chunks = [];
+      fileCount++;
+      file.on('data', d => chunks.push(d));
+      file.on('end', () => {
+        const buf = Buffer.concat(chunks);
+        const ext = path.extname(filename);
         const id = crypto.randomUUID();
         const storedName = id + ext;
         const filePath = path.join(UPLOAD_DIR, storedName);
-        fs.writeFileSync(filePath, part.data);
+        fs.writeFileSync(filePath, buf);
 
         const msg = {
-          id, type: 'file', filename: part.filename, size: part.data.length,
+          id, type: 'file', filename,
+          size: buf.length,
           storedName, time: Date.now()
         };
-        messages.push(msg);
-        results.push(msg);
-      }
-      saveMessages();
-      for (const msg of results) broadcast({ event: 'new', message: msg });
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify(results));
+        writeStreamDone(msg);
+      });
     });
+
+    bb.on('close', () => {
+      // 如果还有文件没处理完（极端情况），等下一个 tick
+      const tryEnd = () => {
+        if (fileDone >= fileCount) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(pending));
+        } else {
+          setImmediate(tryEnd);
+        }
+      };
+      tryEnd();
+    });
+
+    bb.on('error', (err) => {
+      console.error('Busboy error:', err);
+      res.writeHead(500); res.end('Upload error');
+    });
+
+    req.pipe(bb);
     return;
   }
 
@@ -173,9 +178,11 @@ function handleRequest(req, res) {
     const filePath = path.join(UPLOAD_DIR, msg.storedName);
     if (!fs.existsSync(filePath)) { res.writeHead(404); res.end('File deleted'); return; }
     const ext = path.extname(msg.filename);
+    // 对旧浏览器提供 ASCII 化的 filename 回退
+    const asciiFallback = msg.filename.replace(/[^\x20-\x7E]/g, '_').replace(/[\\"]/g, '_');
     res.writeHead(200, {
       'Content-Type': MIME[ext] || 'application/octet-stream',
-      'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(msg.filename)}`,
+      'Content-Disposition': `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(msg.filename)}`,
       'Content-Length': fs.statSync(filePath).size,
     });
     fs.createReadStream(filePath).pipe(res);
@@ -191,9 +198,10 @@ function handleRequest(req, res) {
     if (!fs.existsSync(filePath)) { res.writeHead(404); res.end('File deleted'); return; }
     const ext = path.extname(msg.filename);
     const mime = MIME[ext] || 'application/octet-stream';
+    const asciiFallback = msg.filename.replace(/[^\x20-\x7E]/g, '_').replace(/[\\"]/g, '_');
     res.writeHead(200, {
       'Content-Type': mime,
-      'Content-Disposition': `inline; filename*=UTF-8''${encodeURIComponent(msg.filename)}`,
+      'Content-Disposition': `inline; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(msg.filename)}`,
       'Content-Length': fs.statSync(filePath).size,
     });
     fs.createReadStream(filePath).pipe(res);
